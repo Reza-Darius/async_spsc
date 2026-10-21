@@ -32,6 +32,9 @@ impl<T> Drop for Receiver<T> {
 }
 
 impl<T> Receiver<T> {
+    /// tries to pull a value of the channel, sleeps until a value becomes available
+    ///
+    /// returns error when the called on a closed channel
     async fn recv(&self) -> Result<T, SPSCErr> {
         self.queue.pop().await
     }
@@ -49,6 +52,9 @@ impl<T> Drop for Sender<T> {
 }
 
 impl<T> Sender<T> {
+    /// tries to send a value into the channel, sleeps until a value becomes available
+    ///
+    /// if the channel gets closed, returns error with the passed value lost!
     async fn send(&self, value: T) -> Result<(), SPSCErr> {
         self.queue.push(value).await
     }
@@ -83,11 +89,9 @@ impl<T> SPSCQueue<T> {
             "power of 2 capacity for faster modulo"
         );
 
-        let layout = std::alloc::Layout::array::<T>(cap).unwrap();
-
         unsafe {
+            let layout = std::alloc::Layout::array::<T>(cap).unwrap();
             let ptr = std::alloc::alloc(layout);
-
             let data = match NonNull::new(ptr as *mut T) {
                 Some(ptr) => ptr,
                 None => handle_alloc_error(layout),
@@ -112,16 +116,31 @@ impl<T> SPSCQueue<T> {
     }
 
     // async fn push_many(&self, values: Vec<T>) {
-    //     let cur_head_idx = self.idx(self.prod_head.load(Acquire));
-    //     let prod_tail_idx = self.idx(self.prod_tail.load(Acquire) + 1);
+    //     let n_reserved = values.len();
+    //     let mut v = Some(values);
+    //     poll_fn(|cx| {
+    //         self.prod_waker.register(cx.waker());
+    //         if self.closed.load(Relaxed) {
+    //             return Poll::Ready(Err(SPSCErr::ChannelClosed));
+    //         }
     //
-    //     if prod_tail_idx == cur_head_idx {
-    //         todo!("sleep")
-    //     }
+    //         let head = self.prod_head.load(Relaxed).wrapping_add(n_reserved);
+    //         let cur_head_idx = self.idx(self.prod_head.load(Relaxed));
+    //         let cons_tail_idx = self.idx(self.cons_tail.load(Acquire));
     //
-    //     self.prod_head.fetch_add(1, AcqRel);
-    //     self.write(cur_head_idx, value);
-    //     self.prod_tail.fetch_add(1, AcqRel);
+    //         if cons_tail_idx == self.idx(head + 1) {
+    //             return Poll::Pending;
+    //         }
+    //
+    //         self.prod_head.fetch_add(1, Relaxed);
+    //         self.write(cur_head_idx, v.take().unwrap());
+    //         self.prod_tail.fetch_add(1, Release);
+    //
+    //         self.cons_waker.wake();
+    //
+    //         Poll::Ready(Ok(()))
+    //     })
+    //     .await
     // }
 
     async fn push(&self, value: T) -> Result<(), SPSCErr> {
