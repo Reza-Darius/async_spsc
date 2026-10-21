@@ -59,6 +59,8 @@ pub enum SPSCErr {
     ChannelClosed,
 }
 
+/// a single producer single consumer queue, using two pointer for reader and writer, head being the
+/// "reserved" space and tail the committed space
 struct SPSCQueue<T> {
     data: NonNull<T>,
     cap: usize,
@@ -75,8 +77,11 @@ struct SPSCQueue<T> {
 
 impl<T> SPSCQueue<T> {
     pub fn new(cap: usize) -> Self {
-        assert!(cap >= 2);
-        assert!(cap.is_power_of_two());
+        assert!(cap >= 2, "we leave an empty slot for the full state");
+        assert!(
+            cap.is_power_of_two(),
+            "power of 2 capacity for faster modulo"
+        );
 
         let layout = std::alloc::Layout::array::<T>(cap).unwrap();
 
@@ -103,7 +108,7 @@ impl<T> SPSCQueue<T> {
     }
 
     fn is_empty(&self) -> bool {
-        self.cons_head.load(Acquire) == self.prod_head.load(Acquire)
+        self.cons_head.load(Relaxed) == self.prod_head.load(Relaxed)
     }
 
     // async fn push_many(&self, values: Vec<T>) {
@@ -408,5 +413,4 @@ mod tests {
             c.join().unwrap();
         });
     }
-
 }
