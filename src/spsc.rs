@@ -28,7 +28,7 @@ pub struct Receiver<T> {
 impl<T> Drop for Receiver<T> {
     fn drop(&mut self) {
         self.queue.closed.swap(true, Relaxed);
-        self.queue.prod_waker.wake();
+        self.queue.consumer.prod_waker.wake();
     }
 }
 
@@ -36,7 +36,7 @@ impl<T> Receiver<T> {
     /// tries to pull a value of the channel, sleeps until a value becomes available
     ///
     /// returns error when the called on a closed channel
-    async fn recv(&mut self) -> Result<T, SPSCErr> {
+    pub async fn recv(&mut self) -> Result<T, SPSCErr> {
         self.queue.pop().await
     }
 }
@@ -47,8 +47,10 @@ pub struct Sender<T> {
 
 impl<T> Drop for Sender<T> {
     fn drop(&mut self) {
+        // this release  is needed to make sure the receiver sees an up-to-date head
+        // before checking the closed flag
         self.queue.closed.swap(true, Release);
-        self.queue.cons_waker.wake();
+        self.queue.producer.cons_waker.wake();
     }
 }
 
@@ -56,7 +58,7 @@ impl<T> Sender<T> {
     /// tries to send a value into the channel, sleeps until a value becomes available
     ///
     /// if the channel gets closed, returns error with the passed value lost!
-    async fn send(&mut self, value: T) -> Result<(), SPSCErr> {
+    pub async fn send(&mut self, value: T) -> Result<(), SPSCErr> {
         self.queue.push(value).await
     }
 }
@@ -73,13 +75,22 @@ struct SPSCQueue<T> {
     cap: usize,
     closed: AtomicBool,
 
-    head: AtomicUsize,
-    head_c: Cell<usize>,
-    prod_waker: AtomicWaker,
+    producer: Producer,
+    consumer: Consumer,
+}
 
-    tail: AtomicUsize,
+#[repr(align(64))]
+struct Producer {
+    head: AtomicUsize,
     tail_c: Cell<usize>,
     cons_waker: AtomicWaker,
+}
+
+#[repr(align(64))]
+struct Consumer {
+    tail: AtomicUsize,
+    head_c: Cell<usize>,
+    prod_waker: AtomicWaker,
 }
 
 impl<T> SPSCQueue<T> {
@@ -102,27 +113,31 @@ impl<T> SPSCQueue<T> {
                 data,
                 cap,
                 closed: false.into(),
-                head: 0.into(),
-                head_c: 0.into(),
-                prod_waker: AtomicWaker::new(),
-                tail: 0.into(),
-                tail_c: 0.into(),
-                cons_waker: AtomicWaker::new(),
+                producer: Producer {
+                    head: 0.into(),
+                    tail_c: 0.into(),
+                    cons_waker: AtomicWaker::new(),
+                },
+                consumer: Consumer {
+                    tail: 0.into(),
+                    head_c: 0.into(),
+                    prod_waker: AtomicWaker::new(),
+                },
             }
         }
     }
 
     fn is_empty(&self) -> bool {
-        self.head.load(Relaxed) == self.head.load(Relaxed)
+        self.producer.head.load(Relaxed) == self.producer.head.load(Relaxed)
     }
 
     fn get_head(&self) -> Option<usize> {
-        let head = self.head.load(Relaxed);
-        let tail = self.tail_c.get();
+        let head = self.producer.head.load(Relaxed);
+        let tail = self.producer.tail_c.get();
 
         if self.idx(tail) == self.idx(head.wrapping_add(1)) {
-            let tail = self.tail.load(Acquire);
-            self.tail_c.set(tail); // update cached value
+            let tail = self.consumer.tail.load(Acquire);
+            self.producer.tail_c.set(tail); // update cached value
             if self.idx(tail) == self.idx(head.wrapping_add(1)) {
                 None
             } else {
@@ -134,12 +149,12 @@ impl<T> SPSCQueue<T> {
     }
 
     fn get_tail(&self) -> Option<usize> {
-        let head = self.head_c.get();
-        let tail = self.tail.load(Relaxed);
+        let head = self.consumer.head_c.get();
+        let tail = self.consumer.tail.load(Relaxed);
 
         if self.idx(tail) == self.idx(head) {
-            let head = self.head.load(Acquire);
-            self.head_c.set(head); // update caches value
+            let head = self.producer.head.load(Acquire);
+            self.consumer.head_c.set(head); // update cached value
             if self.idx(tail) == self.idx(head) {
                 None
             } else {
@@ -152,7 +167,14 @@ impl<T> SPSCQueue<T> {
 
     async fn push(&self, value: T) -> Result<(), SPSCErr> {
         let head = poll_fn(|cx| {
-            self.prod_waker.register(cx.waker());
+            if self.closed.load(Relaxed) {
+                return Poll::Ready(Err(SPSCErr::ChannelClosed));
+            }
+            if let Some(head) = self.get_head() {
+                return Poll::Ready(Ok(head));
+            }
+
+            self.consumer.prod_waker.register(cx.waker());
             if self.closed.load(Relaxed) {
                 return Poll::Ready(Err(SPSCErr::ChannelClosed));
             }
@@ -167,15 +189,21 @@ impl<T> SPSCQueue<T> {
 
         self.write(self.idx(head), value);
 
-        self.head.store(head.wrapping_add(1), Release);
-        self.cons_waker.wake();
+        self.producer.head.store(head.wrapping_add(1), Release);
+        self.producer.cons_waker.wake();
 
         Ok(())
     }
 
     async fn pop(&self) -> Result<T, SPSCErr> {
-        poll_fn(|cx| {
-            self.cons_waker.register(cx.waker());
+        let tail = poll_fn(|cx| {
+            if let Some(tail) = self.get_tail() {
+                return Poll::Ready(Ok(tail));
+            }
+
+            self.producer.cons_waker.register(cx.waker());
+            // this acquire is needed to no lose a value
+            // should the sender drop after pushing a value
             let closed = self.closed.load(Acquire);
 
             let Some(tail) = self.get_tail() else {
@@ -186,14 +214,15 @@ impl<T> SPSCQueue<T> {
                 };
             };
 
-            let data = self.read(self.idx(tail));
-            self.tail.store(tail.wrapping_add(1), Release);
-
-            self.prod_waker.wake();
-
-            Poll::Ready(Ok(data))
+            Poll::Ready(Ok(tail))
         })
-        .await
+        .await?;
+
+        let data = self.read(self.idx(tail));
+        self.consumer.tail.store(tail.wrapping_add(1), Release);
+        self.consumer.prod_waker.wake();
+
+        Ok(data)
     }
 
     #[inline(always)]
@@ -220,8 +249,8 @@ unsafe impl<T: Send> Sync for SPSCQueue<T> {}
 impl<T> Drop for SPSCQueue<T> {
     fn drop(&mut self) {
         unsafe {
-            let mut i = self.tail.load(Relaxed);
-            let end = self.head.load(Relaxed);
+            let mut i = self.consumer.tail.load(Relaxed);
+            let end = self.producer.head.load(Relaxed);
             while i != end {
                 drop_in_place(self.data.add(self.idx(i)).as_ptr());
                 i = i.wrapping_add(1);
@@ -301,6 +330,39 @@ mod tests {
             assert_eq!(rx.recv().now_or_never(), Some(Ok(value)));
         }
         assert_eq!(rx.recv().now_or_never(), Some(Err(SPSCErr::ChannelClosed)));
+    }
+
+    #[test]
+    fn pending_recv_wakes_when_data_arrives() {
+        let (mut tx, mut rx) = channel::<u32>(2);
+        let flag = Arc::new(WakeFlag::default());
+        let waker = Waker::from(flag.clone());
+        let mut cx = Context::from_waker(&waker);
+        let mut recv = std::pin::pin!(rx.recv());
+
+        assert_eq!(recv.as_mut().poll(&mut cx), Poll::Pending);
+        assert!(!flag.0.load(Relaxed));
+        assert_eq!(tx.send(1).now_or_never(), Some(Ok(())));
+        assert!(flag.0.load(Relaxed));
+        assert_eq!(recv.as_mut().poll(&mut cx), Poll::Ready(Ok(1)));
+    }
+
+    #[test]
+    fn pending_send_wakes_when_space_becomes_available() {
+        let (mut tx, mut rx) = channel::<u32>(2);
+        assert_eq!(tx.send(0).now_or_never(), Some(Ok(())));
+
+        let flag = Arc::new(WakeFlag::default());
+        let waker = Waker::from(flag.clone());
+        let mut cx = Context::from_waker(&waker);
+        let mut send = std::pin::pin!(tx.send(1));
+
+        assert_eq!(send.as_mut().poll(&mut cx), Poll::Pending);
+        assert!(!flag.0.load(Relaxed));
+        assert_eq!(rx.recv().now_or_never(), Some(Ok(0)));
+        assert!(flag.0.load(Relaxed));
+        assert_eq!(send.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
+        assert_eq!(rx.recv().now_or_never(), Some(Ok(1)));
     }
 
     #[test]

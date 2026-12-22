@@ -8,4 +8,9 @@ futures = "0.3.34"
 tokio = { version = "1.54.0", features = ["sync"] }
 
 [dev-dependencies]
+criterion = "0.8.2"
 tokio = { version = "1.54.0", features = ["macros", "sync"] }
+
+[[bench]]
+name = "channels"
+harness = false
