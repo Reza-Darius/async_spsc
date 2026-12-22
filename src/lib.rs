@@ -17,7 +17,7 @@ use std::{
 
 use atomic_waker::AtomicWaker;
 
-/// creates a new sender receiver pair, panics if cap < 2
+/// creates a new sender receiver pair, panics if passed capacity 0
 ///
 /// capacity is rounded to nearest power of two
 pub fn channel<T>(cap: usize) -> (Sender<T>, Receiver<T>) {
@@ -25,6 +25,7 @@ pub fn channel<T>(cap: usize) -> (Sender<T>, Receiver<T>) {
     (Sender { queue: q.clone() }, Receiver { queue: q })
 }
 
+/// the receiver end of a SPSC channel
 pub struct Receiver<T> {
     queue: Arc<SPSCQueue<T>>,
 }
@@ -40,27 +41,34 @@ impl<T> Receiver<T> {
     /// tries to pull a value of the channel, sleeps until a value becomes available
     ///
     /// returns an error when called on a closed channel without a value remaining
-    pub async fn recv(&mut self) -> Result<T, SPSCErr> {
+    pub async fn recv(&mut self) -> Result<T, RecvError> {
         self.queue.pop().await
     }
 
-    pub fn try_recv(&mut self) -> Result<T, SPSCErr> {
+    /// tries to pull a value of the channel
+    ///
+    /// this function returns immediately either when the channel is empty or a a [recv()] would block
+    pub fn try_recv(&mut self) -> Result<T, RecvError> {
         self.queue.try_pop()
     }
 
+    /// checks if the channel is closed
     pub fn closed(&self) -> bool {
         self.queue.closed.load(Relaxed)
     }
 
+    /// returns the number of items in the channel
     pub fn len(&self) -> usize {
         self.queue.len()
     }
 
+    /// checks if the channel is empty
     pub fn is_empty(&self) -> bool {
         self.queue.is_empty()
     }
 }
 
+/// the sender end of a SPSC channel
 pub struct Sender<T> {
     queue: Arc<SPSCQueue<T>>,
 }
@@ -78,7 +86,7 @@ impl<T> Sender<T> {
     /// tries to send a value into the channel, sleeps until a value becomes available
     ///
     /// returns an error when called on a closed channel
-    pub async fn send(&mut self, value: T) -> Result<(), SPSCErr> {
+    pub async fn send(&mut self, value: T) -> Result<(), SendError<T>> {
         self.queue.push(value).await
     }
 
@@ -94,19 +102,39 @@ impl<T> Sender<T> {
         self.queue.closed.load(Relaxed)
     }
 
-    pub fn try_send(&mut self, value: T) -> Result<(), SPSCErr> {
+    /// Attempts to send immediately, returning the value if the channel is full or closed.
+    pub fn try_send(&mut self, value: T) -> Result<(), SendError<T>> {
         self.queue.try_push(value)
     }
 }
 
+/// A failed send, containing the original unsent value.
 #[derive(Debug, PartialEq, PartialOrd)]
-pub enum SPSCErr {
+pub enum SendError<T> {
+    /// The receiver has been dropped.
+    ChannelClosed(T),
+    /// The channel is full; returned by `try_send`.
+    WouldBlock(T),
+}
+
+impl<T> SendError<T> {
+    /// Returns the value that could not be sent.
+    pub fn into_inner(self) -> T {
+        match self {
+            Self::ChannelClosed(value) | Self::WouldBlock(value) => value,
+        }
+    }
+}
+
+/// A failed receive.
+#[derive(Debug, PartialEq, PartialOrd)]
+pub enum RecvError {
+    /// The sender has been dropped and no messages remain.
     ChannelClosed,
+    /// The channel is empty; returned by `try_recv`.
     WouldBlock,
 }
 
-/// a single producer single consumer queue, using two pointer for reader and writer, head being the
-/// "reserved" space and tail the committed space
 struct SPSCQueue<T> {
     data: NonNull<T>,
     cap: usize,
@@ -132,12 +160,11 @@ struct Consumer {
 
 impl<T> SPSCQueue<T> {
     pub fn new(mut cap: usize) -> Self {
-        assert!(
-            cap >= 2,
-            "cant create a SPSC channel with capacity less than 2"
-        );
-
+        if cap == 1 {
+            cap = 2;
+        }
         cap = cap.next_power_of_two();
+        assert!(cap != 0, "cant create a SPSC channel with capacity 0");
 
         unsafe {
             let layout = std::alloc::Layout::array::<T>(cap).unwrap();
@@ -180,20 +207,52 @@ impl<T> SPSCQueue<T> {
         }
     }
 
+    fn get_head_n(&self, n: usize) -> Option<usize> {
+        let spare_cap = |head: usize, tail: usize| {
+            let n_elements = if head > tail {
+                head - tail
+            } else {
+                self.cap - (tail - head)
+            };
+            self.cap - n_elements
+        };
+
+        // fast path
+        let head = self.producer.head.load(Relaxed);
+        let mut tail = self.producer.tail_cache.get();
+
+        if spare_cap(self.idx(head.wrapping_add(1)), self.idx(tail)) >= n {
+            return Some(head);
+        }
+
+        // slow path
+        tail = self.consumer.tail.load(Acquire);
+        self.producer.tail_cache.set(tail); // update cached value
+
+        if spare_cap(self.idx(head.wrapping_add(1)), self.idx(tail)) >= n {
+            Some(head)
+        } else {
+            None
+        }
+    }
+
     fn get_head(&self) -> Option<usize> {
         let head = self.producer.head.load(Relaxed);
-        let tail = self.producer.tail_cache.get();
+        let mut tail = self.producer.tail_cache.get();
 
-        if self.idx(tail) == self.idx(head.wrapping_add(1)) {
-            let tail = self.consumer.tail.load(Acquire);
-            self.producer.tail_cache.set(tail); // update cached value
-            if self.idx(tail) == self.idx(head.wrapping_add(1)) {
-                None
-            } else {
-                Some(head)
-            }
-        } else {
+        // fast path
+        if self.idx(tail) != self.idx(head.wrapping_add(1)) {
+            return Some(head);
+        };
+
+        // slow path
+        tail = self.consumer.tail.load(Acquire);
+        self.producer.tail_cache.set(tail); // update cached value
+
+        if self.idx(tail) != self.idx(head.wrapping_add(1)) {
             Some(head)
+        } else {
+            None
         }
     }
 
@@ -214,13 +273,13 @@ impl<T> SPSCQueue<T> {
         }
     }
 
-    fn try_push(&self, value: T) -> Result<(), SPSCErr> {
+    fn try_push(&self, value: T) -> Result<(), SendError<T>> {
         if self.closed.load(Relaxed) {
-            return Err(SPSCErr::ChannelClosed);
+            return Err(SendError::ChannelClosed(value));
         }
 
         let Some(head) = self.get_head() else {
-            return Err(SPSCErr::WouldBlock);
+            return Err(SendError::WouldBlock(value));
         };
 
         self.write(self.idx(head), value);
@@ -230,27 +289,30 @@ impl<T> SPSCQueue<T> {
         Ok(())
     }
 
-    async fn push(&self, value: T) -> Result<(), SPSCErr> {
-        let head = poll_fn(|cx| {
+    async fn push(&self, value: T) -> Result<(), SendError<T>> {
+        let Some(head) = poll_fn(|cx| {
             if self.closed.load(Relaxed) {
-                return Poll::Ready(Err(SPSCErr::ChannelClosed));
+                return Poll::Ready(None);
             }
             if let Some(head) = self.get_head() {
-                return Poll::Ready(Ok(head));
+                return Poll::Ready(Some(head));
             }
 
             self.consumer.waker.register(cx.waker());
             if self.closed.load(Relaxed) {
-                return Poll::Ready(Err(SPSCErr::ChannelClosed));
+                return Poll::Ready(None);
             }
 
             let Some(head) = self.get_head() else {
                 return Poll::Pending;
             };
 
-            Poll::Ready(Ok(head))
+            Poll::Ready(Some(head))
         })
-        .await?;
+        .await
+        else {
+            return Err(SendError::ChannelClosed(value));
+        };
 
         self.write(self.idx(head), value);
 
@@ -260,13 +322,13 @@ impl<T> SPSCQueue<T> {
         Ok(())
     }
 
-    fn try_pop(&self) -> Result<T, SPSCErr> {
+    fn try_pop(&self) -> Result<T, RecvError> {
         let Some(tail) = self.get_tail() else {
             let closed = self.closed.load(Acquire);
             return if closed {
-                Err(SPSCErr::ChannelClosed)
+                Err(RecvError::ChannelClosed)
             } else {
-                Err(SPSCErr::WouldBlock)
+                Err(RecvError::WouldBlock)
             };
         };
 
@@ -277,7 +339,7 @@ impl<T> SPSCQueue<T> {
         Ok(data)
     }
 
-    async fn pop(&self) -> Result<T, SPSCErr> {
+    async fn pop(&self) -> Result<T, RecvError> {
         let tail = poll_fn(|cx| {
             if let Some(tail) = self.get_tail() {
                 return Poll::Ready(Ok(tail));
@@ -290,7 +352,7 @@ impl<T> SPSCQueue<T> {
 
             let Some(tail) = self.get_tail() else {
                 return if closed {
-                    Poll::Ready(Err(SPSCErr::ChannelClosed))
+                    Poll::Ready(Err(RecvError::ChannelClosed))
                 } else {
                     Poll::Pending
                 };
@@ -309,6 +371,10 @@ impl<T> SPSCQueue<T> {
 
     #[inline(always)]
     fn idx(&self, i: usize) -> usize {
+        debug_assert!(
+            self.cap.is_power_of_two(),
+            "fast modulo only works on power of two"
+        );
         i & (self.cap - 1)
     }
 
@@ -389,15 +455,24 @@ mod tests {
         let (tx, mut rx) = channel::<u32>(2);
         drop(tx);
 
-        assert_eq!(rx.recv().now_or_never(), Some(Err(SPSCErr::ChannelClosed)));
+        assert_eq!(
+            rx.recv().now_or_never(),
+            Some(Err(RecvError::ChannelClosed))
+        );
     }
 
     #[test]
     fn send_after_receiver_dropped() {
-        let (mut tx, rx) = channel::<u32>(2);
+        let (mut tx, rx) = channel::<String>(2);
         drop(rx);
 
-        assert_eq!(tx.send(1).now_or_never(), Some(Err(SPSCErr::ChannelClosed)));
+        let value = String::from("unsent");
+        let pointer = value.as_ptr();
+        let err = tx.send(value).now_or_never().unwrap().unwrap_err();
+        assert!(matches!(err, SendError::ChannelClosed(_)));
+        let value = err.into_inner();
+        assert_eq!(value, "unsent");
+        assert_eq!(value.as_ptr(), pointer);
     }
 
     #[test]
@@ -411,7 +486,10 @@ mod tests {
         for value in 0..3 {
             assert_eq!(rx.recv().now_or_never(), Some(Ok(value)));
         }
-        assert_eq!(rx.recv().now_or_never(), Some(Err(SPSCErr::ChannelClosed)));
+        assert_eq!(
+            rx.recv().now_or_never(),
+            Some(Err(RecvError::ChannelClosed))
+        );
     }
 
     #[test]
@@ -461,7 +539,7 @@ mod tests {
         assert!(flag.0.load(Relaxed));
         assert_eq!(
             recv.as_mut().poll(&mut cx),
-            Poll::Ready(Err(SPSCErr::ChannelClosed))
+            Poll::Ready(Err(RecvError::ChannelClosed))
         );
     }
 
@@ -481,13 +559,14 @@ mod tests {
         assert!(flag.0.load(Relaxed));
         assert_eq!(
             send.as_mut().poll(&mut cx),
-            Poll::Ready(Err(SPSCErr::ChannelClosed))
+            Poll::Ready(Err(SendError::ChannelClosed(1)))
         );
     }
 
-    fn assert_close_race<T: std::fmt::Debug + PartialEq>(
-        future: impl Future<Output = Result<T, SPSCErr>>,
+    fn assert_close_race<T: std::fmt::Debug + PartialEq, E: std::fmt::Debug + PartialEq>(
+        future: impl Future<Output = Result<T, E>>,
         close_peer: impl FnOnce() + Send,
+        expected_error: E,
     ) {
         let flag = Arc::new(WakeFlag::default());
         let waker = Waker::from(flag.clone());
@@ -505,12 +584,12 @@ mod tests {
         });
 
         match result {
-            Poll::Ready(result) => assert_eq!(result, Err(SPSCErr::ChannelClosed)),
+            Poll::Ready(result) => assert_eq!(result, Err(expected_error)),
             Poll::Pending => {
                 assert!(flag.0.load(Relaxed), "close notification was lost");
                 assert_eq!(
                     future.as_mut().poll(&mut cx),
-                    Poll::Ready(Err(SPSCErr::ChannelClosed))
+                    Poll::Ready(Err(expected_error))
                 );
             }
         }
@@ -520,7 +599,7 @@ mod tests {
     fn sender_drop_races_with_recv_registration() {
         for _ in 0..100 {
             let (tx, mut rx) = channel::<u32>(2);
-            assert_close_race(rx.recv(), move || drop(tx));
+            assert_close_race(rx.recv(), move || drop(tx), RecvError::ChannelClosed);
         }
     }
 
@@ -529,7 +608,7 @@ mod tests {
         for _ in 0..100 {
             let (mut tx, rx) = channel::<u32>(2);
             assert_eq!(tx.send(0).now_or_never(), Some(Ok(())));
-            assert_close_race(tx.send(1), move || drop(rx));
+            assert_close_race(tx.send(1), move || drop(rx), SendError::ChannelClosed(1));
         }
     }
 
@@ -564,8 +643,32 @@ mod tests {
                 }
             }
 
-            assert_eq!(rx.recv().now_or_never(), Some(Err(SPSCErr::ChannelClosed)));
+            assert_eq!(
+                rx.recv().now_or_never(),
+                Some(Err(RecvError::ChannelClosed))
+            );
         }
+    }
+
+    #[test]
+    fn try_send_returns_unsent_value() {
+        let (mut tx, mut rx) = channel::<String>(2);
+        assert_eq!(rx.try_recv(), Err(RecvError::WouldBlock));
+        tx.try_send(String::from("first")).unwrap();
+
+        let value = String::from("second");
+        let pointer = value.as_ptr();
+        let err = tx.try_send(value).unwrap_err();
+        assert!(matches!(err, SendError::WouldBlock(_)));
+        let value = err.into_inner();
+        assert_eq!(value.as_ptr(), pointer);
+
+        drop(rx);
+        let err = tx.try_send(value).unwrap_err();
+        assert!(matches!(err, SendError::ChannelClosed(_)));
+        let value = err.into_inner();
+        assert_eq!(value, "second");
+        assert_eq!(value.as_ptr(), pointer);
     }
 
     #[test]
