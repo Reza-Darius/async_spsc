@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use std::{
     alloc::handle_alloc_error,
     cell::Cell,
@@ -113,7 +111,7 @@ impl<T> Sender<T> {
 pub enum SendError<T> {
     /// The receiver has been dropped.
     ChannelClosed(T),
-    /// The channel is full; returned by `try_send`.
+    /// The channel is full, returned by `try_send`.
     WouldBlock(T),
 }
 
@@ -131,7 +129,7 @@ impl<T> SendError<T> {
 pub enum RecvError {
     /// The sender has been dropped and no messages remain.
     ChannelClosed,
-    /// The channel is empty; returned by `try_recv`.
+    /// The channel is empty, returned by `try_recv`.
     WouldBlock,
 }
 
@@ -160,18 +158,21 @@ struct Consumer {
 
 impl<T> SPSCQueue<T> {
     pub fn new(mut cap: usize) -> Self {
+        assert!(cap != 0, "cant create a SPSC channel with capacity 0");
         if cap == 1 {
             cap = 2;
         }
         cap = cap.next_power_of_two();
-        assert!(cap != 0, "cant create a SPSC channel with capacity 0");
 
         unsafe {
-            let layout = std::alloc::Layout::array::<T>(cap).unwrap();
-            let ptr = std::alloc::alloc(layout);
-            let data = match NonNull::new(ptr as *mut T) {
-                Some(ptr) => ptr,
-                None => handle_alloc_error(layout),
+            // skip allocation for ZSTs
+            let data = if std::mem::size_of::<T>() != 0 {
+                let layout = std::alloc::Layout::array::<T>(cap).unwrap();
+                let ptr = std::alloc::alloc(layout);
+
+                NonNull::new(ptr as *mut T).unwrap_or_else(|| handle_alloc_error(layout))
+            } else {
+                NonNull::dangling()
             };
 
             SPSCQueue {
@@ -199,29 +200,17 @@ impl<T> SPSCQueue<T> {
     fn len(&self) -> usize {
         let head = self.producer.head.load(Relaxed);
         let tail = self.consumer.tail.load(Relaxed);
-
-        if head > tail {
-            head - tail
-        } else {
-            self.cap - (tail - head)
-        }
+        head.wrapping_sub(tail)
     }
 
     fn get_head_n(&self, n: usize) -> Option<usize> {
-        let spare_cap = |head: usize, tail: usize| {
-            let n_elements = if head > tail {
-                head - tail
-            } else {
-                self.cap - (tail - head)
-            };
-            self.cap - n_elements
-        };
+        let fits = |head: usize, tail: usize| self.cap - (head.wrapping_sub(tail)) >= n;
 
         // fast path
         let head = self.producer.head.load(Relaxed);
         let mut tail = self.producer.tail_cache.get();
 
-        if spare_cap(self.idx(head.wrapping_add(1)), self.idx(tail)) >= n {
+        if fits(head.wrapping_add(1), tail) {
             return Some(head);
         }
 
@@ -229,7 +218,7 @@ impl<T> SPSCQueue<T> {
         tail = self.consumer.tail.load(Acquire);
         self.producer.tail_cache.set(tail); // update cached value
 
-        if spare_cap(self.idx(head.wrapping_add(1)), self.idx(tail)) >= n {
+        if fits(head.wrapping_add(1), tail) {
             Some(head)
         } else {
             None
@@ -323,8 +312,8 @@ impl<T> SPSCQueue<T> {
     }
 
     fn try_pop(&self) -> Result<T, RecvError> {
+        let closed = self.closed.load(Acquire);
         let Some(tail) = self.get_tail() else {
-            let closed = self.closed.load(Acquire);
             return if closed {
                 Err(RecvError::ChannelClosed)
             } else {
@@ -399,12 +388,16 @@ impl<T> Drop for SPSCQueue<T> {
         unsafe {
             let mut i = self.consumer.tail.load(Relaxed);
             let end = self.producer.head.load(Relaxed);
+
             while i != end {
                 drop_in_place(self.data.add(self.idx(i)).as_ptr());
                 i = i.wrapping_add(1);
             }
-            let layout = std::alloc::Layout::array::<T>(self.cap).unwrap();
-            std::alloc::dealloc(self.data.as_ptr().cast(), layout);
+
+            if std::mem::size_of::<T>() != 0 {
+                let layout = std::alloc::Layout::array::<T>(self.cap).unwrap();
+                std::alloc::dealloc(self.data.as_ptr().cast(), layout);
+            }
         }
     }
 }
