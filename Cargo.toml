@@ -3,12 +3,16 @@ name = "async_spsc"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+loom = []
+
 [dependencies]
 atomic-waker = "1.1.2"
 
 [dev-dependencies]
 criterion = "0.8.2"
 futures = "0.3.34"
+loom = { version = "0.7", features = ["futures"] }
 tokio = { version = "1.54.0", features = ["macros", "sync"] }
 
 [[bench]]

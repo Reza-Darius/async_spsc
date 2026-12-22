@@ -1,19 +1,32 @@
 use std::{
     alloc::handle_alloc_error,
-    cell::Cell,
     future::poll_fn,
     ptr::{NonNull, drop_in_place},
-    sync::{
-        Arc,
-        atomic::{
-            AtomicBool, AtomicUsize,
-            Ordering::{Acquire, Relaxed, Release},
-        },
-    },
+    sync::atomic::Ordering::{Acquire, Relaxed, Release},
     task::Poll,
 };
 
+#[cfg(not(all(test, feature = "loom")))]
 use atomic_waker::AtomicWaker;
+#[cfg(not(all(test, feature = "loom")))]
+use std::{
+    cell::Cell,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize},
+    },
+};
+
+#[cfg(all(test, feature = "loom"))]
+use loom::{
+    cell::Cell,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize},
+    },
+};
+#[cfg(all(test, feature = "loom"))]
+use loom_tests::AtomicWaker;
 
 /// creates a new sender receiver pair, panics if passed capacity 0
 ///
@@ -134,6 +147,9 @@ pub enum RecvError {
 }
 
 struct SPSCQueue<T> {
+    #[cfg(all(test, feature = "loom"))]
+    slots: Vec<Cell<()>>,
+
     data: NonNull<T>,
     cap: usize,
     closed: AtomicBool,
@@ -177,6 +193,8 @@ impl<T> SPSCQueue<T> {
 
             SPSCQueue {
                 data,
+                #[cfg(all(test, feature = "loom"))]
+                slots: (0..cap).map(|_| Cell::new(())).collect(),
                 cap,
                 closed: false.into(),
                 producer: Producer {
@@ -369,6 +387,8 @@ impl<T> SPSCQueue<T> {
 
     #[inline(always)]
     fn write(&self, i: usize, value: T) {
+        #[cfg(all(test, feature = "loom"))]
+        self.slots[i].set(());
         unsafe {
             self.data.add(i).write(value);
         }
@@ -376,6 +396,8 @@ impl<T> SPSCQueue<T> {
 
     #[inline(always)]
     fn read(&self, i: usize) -> T {
+        #[cfg(all(test, feature = "loom"))]
+        self.slots[i].get();
         unsafe { self.data.add(i).read() }
     }
 }
@@ -402,7 +424,7 @@ impl<T> Drop for SPSCQueue<T> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "loom")))]
 mod tests {
     use super::*;
     use futures::FutureExt;
@@ -682,5 +704,118 @@ mod tests {
             tx.send(1).now_or_never();
         }
         assert_eq!(tx.len(), 6);
+    }
+}
+
+#[cfg(all(test, feature = "loom"))]
+mod loom_tests {
+    use super::{RecvError, SendError, channel};
+    use loom::{future::block_on, model, thread};
+
+    // Adapt Loom's modeled waker to the borrowed register API in atomic-waker.
+    pub(super) struct AtomicWaker(loom::future::AtomicWaker);
+
+    impl AtomicWaker {
+        pub(super) fn new() -> Self {
+            Self(loom::future::AtomicWaker::new())
+        }
+
+        pub(super) fn register(&self, waker: &std::task::Waker) {
+            self.0.register_by_ref(waker);
+        }
+
+        pub(super) fn wake(&self) {
+            self.0.wake();
+        }
+    }
+
+    #[test]
+    fn recv_observes_sender_drop() {
+        model(|| {
+            let (tx, mut rx) = channel::<u32>(2);
+            let closer = thread::spawn(move || drop(tx));
+            assert_eq!(block_on(rx.recv()), Err(RecvError::ChannelClosed));
+            closer.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn full_send_recovers_value_on_receiver_drop() {
+        model(|| {
+            let (mut tx, rx) = channel(2);
+            tx.try_send(1).unwrap();
+            let closer = thread::spawn(move || drop(rx));
+            assert_eq!(block_on(tx.send(2)), Err(SendError::ChannelClosed(2)));
+            closer.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn try_recv_drains_final_send_before_close() {
+        model(|| {
+            let (mut tx, mut rx) = channel(2);
+            let receiver = thread::spawn(move || (rx.try_recv(), rx));
+            tx.try_send(42).unwrap();
+            drop(tx);
+            let (first, mut rx) = receiver.join().unwrap();
+            match first {
+                Err(RecvError::WouldBlock) => assert_eq!(rx.try_recv(), Ok(42)),
+                result => assert_eq!(result, Ok(42)),
+            }
+            assert_eq!(rx.try_recv(), Err(RecvError::ChannelClosed));
+        });
+    }
+
+    #[test]
+    fn recv_drains_final_send_before_close() {
+        model(|| {
+            let (mut tx, mut rx) = channel(2);
+            let sender = thread::spawn(move || tx.try_send(42).unwrap());
+            assert_eq!(block_on(rx.recv()), Ok(42));
+            assert_eq!(block_on(rx.recv()), Err(RecvError::ChannelClosed));
+            sender.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn cancelled_send_is_replaced_when_space_opens() {
+        use futures::FutureExt;
+
+        model(|| {
+            let (mut tx, mut rx) = channel(2);
+            tx.try_send(1).unwrap();
+            assert_eq!(tx.send(2).now_or_never(), None);
+            let receiver = thread::spawn(move || {
+                assert_eq!(rx.try_recv(), Ok(1));
+                rx
+            });
+            block_on(tx.send(3)).unwrap();
+            let mut rx = receiver.join().unwrap();
+            assert_eq!(rx.try_recv(), Ok(3));
+            assert_eq!(rx.try_recv(), Err(RecvError::WouldBlock));
+        });
+    }
+
+    #[test]
+    fn fifo_across_slot_reuse() {
+        // Bound the longer scenario, which alternates between full and empty.
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(2);
+        builder.check(|| {
+            let (mut tx, mut rx) = channel(2);
+            let sender = thread::spawn(move || {
+                block_on(async {
+                    for value in 0..3 {
+                        tx.send(value).await.unwrap();
+                    }
+                })
+            });
+            block_on(async {
+                for expected in 0..3 {
+                    assert_eq!(rx.recv().await, Ok(expected));
+                }
+            });
+            sender.join().unwrap();
+        });
     }
 }
