@@ -1,4 +1,4 @@
-use async_spsc::spsc;
+use async_spsc::channel;
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use futures::{executor::block_on, join};
 use std::{
@@ -56,7 +56,7 @@ fn channels(c: &mut Criterion) {
                 |b, &capacity| {
                     b.iter_custom(|iterations| {
                         // The SPSC ring reserves one slot to distinguish full from empty.
-                        let (mut tx, mut rx) = spsc::channel::<u64>(capacity + 1);
+                        let (mut tx, mut rx) = channel::<u64>(capacity + 1);
                         let messages = iterations * MESSAGES_PER_ITERATION;
 
                         time_transfer(
