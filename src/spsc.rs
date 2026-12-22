@@ -16,6 +16,9 @@ use std::{
 
 use futures::{future::poll_fn, task::AtomicWaker};
 
+/// creates a new sender receiver pair, panics if cap < 2
+///
+/// capacity is rounded to nearest power of two
 pub fn channel<T>(cap: usize) -> (Sender<T>, Receiver<T>) {
     let q = Arc::new(SPSCQueue::new(cap));
     (Sender { queue: q.clone() }, Receiver { queue: q })
@@ -38,6 +41,14 @@ impl<T> Receiver<T> {
     /// returns an error when called on a closed channel without a value remaining
     pub async fn recv(&mut self) -> Result<T, SPSCErr> {
         self.queue.pop().await
+    }
+
+    pub fn try_recv(&mut self) -> Result<T, SPSCErr> {
+        self.queue.try_pop()
+    }
+
+    pub fn closed(&self) -> bool {
+        self.queue.closed.load(Relaxed)
     }
 
     pub fn len(&self) -> usize {
@@ -77,11 +88,20 @@ impl<T> Sender<T> {
     pub fn is_empty(&self) -> bool {
         self.queue.is_empty()
     }
+
+    pub fn closed(&self) -> bool {
+        self.queue.closed.load(Relaxed)
+    }
+
+    pub fn try_send(&mut self, value: T) -> Result<(), SPSCErr> {
+        self.queue.try_push(value)
+    }
 }
 
 #[derive(Debug, PartialEq, PartialOrd)]
 pub enum SPSCErr {
     ChannelClosed,
+    WouldBlock,
 }
 
 /// a single producer single consumer queue, using two pointer for reader and writer, head being the
@@ -110,12 +130,13 @@ struct Consumer {
 }
 
 impl<T> SPSCQueue<T> {
-    pub fn new(cap: usize) -> Self {
-        assert!(cap >= 2, "we leave an empty slot for the full state");
+    pub fn new(mut cap: usize) -> Self {
         assert!(
-            cap.is_power_of_two(),
-            "power of 2 capacity for faster modulo"
+            cap >= 2,
+            "cant create a SPSC channel with capacity less than 2"
         );
+
+        cap = cap.next_power_of_two();
 
         unsafe {
             let layout = std::alloc::Layout::array::<T>(cap).unwrap();
@@ -196,6 +217,22 @@ impl<T> SPSCQueue<T> {
         }
     }
 
+    fn try_push(&self, value: T) -> Result<(), SPSCErr> {
+        if self.closed.load(Relaxed) {
+            return Err(SPSCErr::ChannelClosed);
+        }
+
+        let Some(head) = self.get_head() else {
+            return Err(SPSCErr::WouldBlock);
+        };
+
+        self.write(self.idx(head), value);
+        self.producer.head.store(head.wrapping_add(1), Release);
+        self.producer.waker.wake();
+
+        Ok(())
+    }
+
     async fn push(&self, value: T) -> Result<(), SPSCErr> {
         let head = poll_fn(|cx| {
             if self.closed.load(Relaxed) {
@@ -224,6 +261,23 @@ impl<T> SPSCQueue<T> {
         self.producer.waker.wake();
 
         Ok(())
+    }
+
+    fn try_pop(&self) -> Result<T, SPSCErr> {
+        let Some(tail) = self.get_tail() else {
+            let closed = self.closed.load(Acquire);
+            return if closed {
+                Err(SPSCErr::ChannelClosed)
+            } else {
+                Err(SPSCErr::WouldBlock)
+            };
+        };
+
+        let data = self.read(self.idx(tail));
+        self.consumer.tail.store(tail.wrapping_add(1), Release);
+        self.consumer.waker.wake();
+
+        Ok(data)
     }
 
     async fn pop(&self) -> Result<T, SPSCErr> {
