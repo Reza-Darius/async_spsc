@@ -6,9 +6,9 @@ use std::{
     task::Poll,
 };
 
-#[cfg(not(all(test, feature = "loom")))]
+#[cfg(not(loom))]
 use atomic_waker::AtomicWaker;
-#[cfg(not(all(test, feature = "loom")))]
+#[cfg(not(loom))]
 use std::{
     cell::Cell,
     sync::{
@@ -17,7 +17,7 @@ use std::{
     },
 };
 
-#[cfg(all(test, feature = "loom"))]
+#[cfg(loom)]
 use loom::{
     cell::Cell,
     sync::{
@@ -25,7 +25,8 @@ use loom::{
         atomic::{AtomicBool, AtomicUsize},
     },
 };
-#[cfg(all(test, feature = "loom"))]
+
+#[cfg(loom)]
 use loom_tests::AtomicWaker;
 
 /// creates a new sender receiver pair, panics if passed capacity 0
@@ -147,7 +148,7 @@ pub enum RecvError {
 }
 
 struct SPSCQueue<T> {
-    #[cfg(all(test, feature = "loom"))]
+    #[cfg(loom)]
     slots: Vec<Cell<()>>,
 
     data: NonNull<T>,
@@ -193,7 +194,7 @@ impl<T> SPSCQueue<T> {
 
             SPSCQueue {
                 data,
-                #[cfg(all(test, feature = "loom"))]
+                #[cfg(loom)]
                 slots: (0..cap).map(|_| Cell::new(())).collect(),
                 cap,
                 closed: false.into(),
@@ -387,7 +388,7 @@ impl<T> SPSCQueue<T> {
 
     #[inline(always)]
     fn write(&self, i: usize, value: T) {
-        #[cfg(all(test, feature = "loom"))]
+        #[cfg(loom)]
         self.slots[i].set(());
         unsafe {
             self.data.add(i).write(value);
@@ -396,7 +397,7 @@ impl<T> SPSCQueue<T> {
 
     #[inline(always)]
     fn read(&self, i: usize) -> T {
-        #[cfg(all(test, feature = "loom"))]
+        #[cfg(loom)]
         self.slots[i].get();
         unsafe { self.data.add(i).read() }
     }
@@ -424,7 +425,7 @@ impl<T> Drop for SPSCQueue<T> {
     }
 }
 
-#[cfg(all(test, not(feature = "loom")))]
+#[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
     use futures::FutureExt;
@@ -707,9 +708,11 @@ mod tests {
     }
 }
 
-#[cfg(all(test, feature = "loom"))]
+#[cfg(loom)]
 mod loom_tests {
+    #[cfg(test)]
     use super::{RecvError, SendError, channel};
+    #[cfg(test)]
     use loom::{future::block_on, model, thread};
 
     // Adapt Loom's modeled waker to the borrowed register API in atomic-waker.
